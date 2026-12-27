@@ -59,6 +59,10 @@ type Chain = "evm" | "starknet";
 
 Selects chain-specific tick and sqrt ratio bounds.
 
+To use live pool data, see [how to read a pool's price on EVM and Starknet](https://ekubo.org/docs/integration-guides/reading-pool-price/).
+The [tick and price reference](https://ekubo.org/docs/reference/price-representation/)
+explains how each chain encodes sqrt ratios and how token decimals affect the displayed price.
+
 ---
 
 ### Constants
