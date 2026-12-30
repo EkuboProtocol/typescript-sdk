@@ -1,5 +1,11 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdtempSync,
+  mkdirSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,43 +13,41 @@ import * as sdk from "../src";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
-function run(command: string[], cwd: string) {
-  const result = Bun.spawnSync(command, {
+async function run(command: string[], cwd: string) {
+  const result = Bun.spawn(command, {
     cwd,
     stdout: "pipe",
     stderr: "pipe",
   });
-  expect(
-    result.exitCode,
-    `${command.join(" ")}\n${result.stdout.toString()}${result.stderr.toString()}`,
-  ).toBe(0);
-  return result.stdout.toString();
+  const [code, out, err] = await Promise.all([
+    result.exited,
+    new Response(result.stdout).text(),
+    new Response(result.stderr).text(),
+  ]);
+  expect(code, `${command.join(" ")}\n${out}${err}`).toBe(0);
 }
 
-test("packed ESM package resolves declarations and preserves runtime exports", () => {
+test("packed ESM package resolves declarations and preserves runtime exports", async () => {
   const consumer = mkdtempSync(join(tmpdir(), "ekubo-sdk-consumer-"));
   try {
-    run(["bun", "run", "build"], root);
-    const packed = JSON.parse(
-      run(
-        [
-          "npm",
-          "pack",
-          "--ignore-scripts",
-          "--json",
-          "--pack-destination",
-          consumer,
-        ],
-        root,
-      ),
-    ) as { filename: string }[];
+    await run(["bun", "run", "build"], root);
+    await run(
+      ["npm", "pack", "--ignore-scripts", "--pack-destination", consumer],
+      root,
+    );
+    // npm 11 and 12 report pack results in different JSON shapes. Check
+    // the actual artifact in this test's empty destination directory.
+    const packed = readdirSync(consumer).filter((file) =>
+      file.endsWith(".tgz"),
+    );
+    expect(packed).toHaveLength(1);
     const installed = join(consumer, "node_modules", "@ekubo", "sdk");
     mkdirSync(installed, { recursive: true });
-    run(
+    await run(
       [
         "tar",
         "-xzf",
-        join(consumer, packed[0].filename),
+        join(consumer, packed[0]),
         "--strip-components=1",
         "-C",
         installed,
@@ -58,26 +62,34 @@ test("packed ESM package resolves declarations and preserves runtime exports", (
       join(consumer, "consumer.ts"),
       'import { toSqrtRatio, EVM_MAX_TICK } from "@ekubo/sdk";\nconst ratio: bigint = toSqrtRatio(0, "starknet");\nconst tick: number = EVM_MAX_TICK;\n',
     );
+    // All six consumers use --noEmit and read the same unpacked files.
+    const checks: Promise<void>[] = [];
     for (const mode of ["node16", "nodenext", "bundler"]) {
       for (const skipLibCheck of [false, true]) {
-        run(
-          [
-            join(root, "node_modules", ".bin", "tsc"),
-            "--noEmit",
-            "--strict",
-            "--target",
-            "es2020",
-            "--module",
-            mode === "bundler" ? "esnext" : mode,
-            "--moduleResolution",
-            mode,
-            "--skipLibCheck",
-            String(skipLibCheck),
-            "consumer.ts",
-          ],
-          consumer,
+        checks.push(
+          run(
+            [
+              join(root, "node_modules", ".bin", "tsc"),
+              "--noEmit",
+              "--strict",
+              "--target",
+              "es2020",
+              "--module",
+              mode === "bundler" ? "esnext" : mode,
+              "--moduleResolution",
+              mode,
+              "--skipLibCheck",
+              String(skipLibCheck),
+              "consumer.ts",
+            ],
+            consumer,
+          ),
         );
       }
+    }
+    // Let every compiler finish before finally removes the shared files.
+    for (const check of await Promise.allSettled(checks)) {
+      if (check.status === "rejected") throw check.reason;
     }
     writeFileSync(
       join(consumer, "runtime.mjs"),
@@ -89,7 +101,7 @@ assert.equal(sdk.toSqrtRatio(0, "starknet"), 1n << 128n);
 assert.equal(sdk.EVM_MAX_TICK, 88722835);
 `,
     );
-    run(["node", "runtime.mjs"], consumer);
+    await run(["node", "runtime.mjs"], consumer);
   } finally {
     rmSync(consumer, { recursive: true, force: true });
   }
